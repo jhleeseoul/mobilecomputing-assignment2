@@ -56,6 +56,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import com.example.assignment_2.classification.ImageClassifier
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.assignment_2.har.HarClassifier
 import com.example.assignment_2.har.HarSensorPipeline
@@ -447,6 +448,7 @@ private const val HAR_CHART_MAX_POINTS = 180
 @Composable
 private fun ClassificationScreenSkeleton() {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var hasCameraPermission by remember { mutableStateOf(context.hasCameraPermission()) }
     val permissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -462,7 +464,19 @@ private fun ClassificationScreenSkeleton() {
 
     val latestFrameRef = remember { AtomicReference<Bitmap?>(null) }
     var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var classifier by remember { mutableStateOf<ImageClassifier?>(null) }
+    var isInferencing by remember { mutableStateOf(false) }
+    var predictionText by remember { mutableStateOf("-") }
+    var confidenceText by remember { mutableStateOf("-") }
     var statusText by remember { mutableStateOf("Preparing camera preview...") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            classifier?.close()
+            latestFrameRef.getAndSet(null)?.safeRecycle()
+            capturedBitmap?.safeRecycle()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -478,15 +492,48 @@ private fun ClassificationScreenSkeleton() {
                     return@Button
                 }
 
-                capturedBitmap = current.copy(current.config ?: Bitmap.Config.ARGB_8888, false)
-                statusText = "Frame captured. Inference will run in the next step."
+                val snapshot = current.copy(current.config ?: Bitmap.Config.ARGB_8888, false)
+                capturedBitmap?.safeRecycle()
+                capturedBitmap = snapshot
+
+                val readyClassifier = classifier ?: runCatching {
+                    ImageClassifier(context.applicationContext)
+                }.onFailure { error ->
+                    statusText = "Failed to load classification model: ${error.message}"
+                }.getOrNull()
+
+                if (readyClassifier == null) return@Button
+                classifier = readyClassifier
+
+                isInferencing = true
+                statusText = "Running image classification..."
+
+                coroutineScope.launch(Dispatchers.Default) {
+                    val result = runCatching {
+                        readyClassifier.predict(snapshot)
+                    }
+                    withContext(Dispatchers.Main) {
+                        result.onSuccess { prediction ->
+                            predictionText = prediction.label
+                            confidenceText = String.format(
+                                Locale.US,
+                                "%.2f%%",
+                                prediction.confidence * 100f
+                            )
+                            statusText = "Done"
+                        }.onFailure { error ->
+                            statusText = "Inference failed: ${error.message}"
+                        }
+                        isInferencing = false
+                    }
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp),
-            enabled = hasCameraPermission
+            enabled = hasCameraPermission && !isInferencing
         ) {
-            Text("CAPTURE")
+            Text(if (isInferencing) "INFERRING..." else "CAPTURE")
         }
 
         Card(
@@ -498,10 +545,12 @@ private fun ClassificationScreenSkeleton() {
                 ClassificationCameraPreview(
                     modifier = Modifier.fillMaxSize(),
                     onFrameAvailable = { frame ->
-                        latestFrameRef.set(frame)
+                        latestFrameRef.getAndSet(frame)?.safeRecycle()
                     },
                     onCameraReady = {
-                        statusText = "Preview running. Tap CAPTURE."
+                        if (!isInferencing) {
+                            statusText = "Preview running. Tap CAPTURE."
+                        }
                     },
                     onCameraError = { message ->
                         statusText = message
@@ -544,11 +593,11 @@ private fun ClassificationScreenSkeleton() {
         }
 
         Text(
-            text = "Prediction: -",
+            text = "Prediction: $predictionText",
             style = MaterialTheme.typography.titleMedium
         )
         Text(
-            text = "Confidence: -",
+            text = "Confidence: $confidenceText",
             style = MaterialTheme.typography.bodyLarge
         )
         Text(
@@ -675,6 +724,12 @@ private fun Context.hasCameraPermission(): Boolean {
         this,
         Manifest.permission.CAMERA
     ) == PackageManager.PERMISSION_GRANTED
+}
+
+private fun Bitmap.safeRecycle() {
+    if (!isRecycled) {
+        recycle()
+    }
 }
 
 private const val PREVIEW_ANALYSIS_INTERVAL = 3
